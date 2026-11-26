@@ -905,11 +905,8 @@ pub struct ViewState {
     pub overlay_stack: Vec<Overlay>,
     /// Pending navigation commands to send to daemon (queued by overlay changes).
     pub nav_commands: Vec<Command>,
-    /// True once we've synced nav overlay state from the daemon on initial connect.
-    /// After that, the client is authoritative for nav state — daemon snapshots
-    /// must not overwrite it, or we get glitches when a snapshot arrives between
-    /// a client-side push and the daemon's ack of the corresponding nav command.
-    pub nav_synced_from_daemon: bool,
+    /// False until the daemon's first snapshot has been applied.
+    pub synced_with_daemon: bool,
     pub toast: Option<Toast>,
 
     // Cover art image (client-side only)
@@ -1100,7 +1097,7 @@ impl ViewState {
                 .map(|n| n.to_overlay())
                 .collect(),
             nav_commands: Vec::new(),
-            nav_synced_from_daemon: true, // initial snapshot was consumed in the constructor
+            synced_with_daemon: true,
             toast: None,
             cover_image: None,
             cover_image_url: String::new(),
@@ -1110,6 +1107,13 @@ impl ViewState {
             scroll: RefCell::default(),
         };
         view.restore_memory(&snap.view_memory);
+        view
+    }
+
+    /// Placeholder shown until the daemon's first snapshot arrives.
+    fn awaiting_daemon() -> Self {
+        let mut view = Self::from_snapshot(&DaemonSnapshot::default());
+        view.synced_with_daemon = false;
         view
     }
 
@@ -1265,19 +1269,6 @@ impl ViewState {
         if let Some(nav) = new.to_nav() {
             self.nav_commands.push(Command::ClearNavOverlayStack);
             self.nav_commands.push(Command::PushNavOverlay(nav));
-        }
-    }
-
-    /// Returns true if the current overlay is a navigation overlay (or None).
-    /// Used to decide whether to sync from daemon nav state.
-    fn is_nav_or_none_overlay(&self) -> bool {
-        match &self.overlay {
-            None => true,
-            Some(Overlay::ArtistDetail)
-            | Some(Overlay::AlbumDetail { .. })
-            | Some(Overlay::PlaylistDetail { .. })
-            | Some(Overlay::GenreDetail { .. }) => true,
-            _ => false,
         }
     }
 
@@ -1440,6 +1431,14 @@ impl ViewState {
     }
 
     fn update_from_snapshot(&mut self, snap: DaemonSnapshot) {
+        // The first snapshot restores the page the previous window was on.
+        // Afterwards the client is authoritative for navigation, or snapshots
+        // would race with pushes the daemon has not acknowledged yet.
+        if !self.synced_with_daemon {
+            *self = Self::from_snapshot(&snap);
+            return;
+        }
+
         let prev_screen = self.screen;
 
         self.screen = snap.screen;
@@ -1517,62 +1516,6 @@ impl ViewState {
         self.genre_detail = snap.genre_detail;
         self.genre_detail_loading = snap.genre_detail_loading;
 
-        // Restore navigation overlay from daemon state.
-        // Only apply if the current overlay is a nav type or None (don't clobber UI overlays).
-        // Skip entirely once we've synced once — the client is authoritative for nav
-        // afterwards. Reapplying every tick races with pending client-side pushes
-        // (which are async to the daemon) and causes flicker + loss of stack state.
-        if !self.nav_synced_from_daemon && self.is_nav_or_none_overlay() {
-            let new_overlay = snap.nav_overlay.map(|n| n.to_overlay());
-            // Preserve client-side `selected` for PlaylistDetail: the daemon only
-            // tracks that the overlay *exists*, not the cursor position within it.
-            // Without this, every 250ms tick would reset selected to 0.
-            self.overlay = match (new_overlay, &self.overlay) {
-                (
-                    Some(Overlay::PlaylistDetail { .. }),
-                    Some(Overlay::PlaylistDetail { selected }),
-                ) => Some(Overlay::PlaylistDetail {
-                    selected: *selected,
-                }),
-                (
-                    Some(Overlay::GenreDetail { .. }),
-                    Some(Overlay::GenreDetail { sub_tab, selected }),
-                ) => Some(Overlay::GenreDetail {
-                    sub_tab: *sub_tab,
-                    selected: *selected,
-                }),
-                (new, _) => new,
-            };
-            // Rebuild overlay_stack from daemon, but preserve UI-only fields
-            // (sub_tab, selected) of matching client-side entries — the daemon
-            // doesn't track those.
-            let prev_stack = std::mem::take(&mut self.overlay_stack);
-            self.overlay_stack = snap
-                .nav_overlay_stack
-                .into_iter()
-                .enumerate()
-                .map(|(i, n)| {
-                    let new = n.to_overlay();
-                    match (new, prev_stack.get(i)) {
-                        (
-                            Overlay::GenreDetail { .. },
-                            Some(Overlay::GenreDetail { sub_tab, selected }),
-                        ) => Overlay::GenreDetail {
-                            sub_tab: *sub_tab,
-                            selected: *selected,
-                        },
-                        (
-                            Overlay::PlaylistDetail { .. },
-                            Some(Overlay::PlaylistDetail { selected }),
-                        ) => Overlay::PlaylistDetail {
-                            selected: *selected,
-                        },
-                        (new, _) => new,
-                    }
-                })
-                .collect();
-            self.nav_synced_from_daemon = true;
-        }
         if snap.status_msg != self.status_msg {
             self.set_status_msg(snap.status_msg);
         }
@@ -2049,7 +1992,7 @@ impl Client {
         });
 
         Ok(Self {
-            view: ViewState::from_snapshot(&DaemonSnapshot::default()),
+            view: ViewState::awaiting_daemon(),
             server_rx,
             writer: write_half,
             picker,
@@ -5986,7 +5929,8 @@ mod tests {
         });
         view.genres_filter_input = "rock".into();
 
-        let reopened = ViewState::from_snapshot(&DaemonSnapshot {
+        let mut reopened = ViewState::awaiting_daemon();
+        reopened.update_from_snapshot(DaemonSnapshot {
             view_memory: view.memory(),
             ..snap
         });
